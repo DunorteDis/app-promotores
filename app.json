@@ -101,7 +101,7 @@
         "android.permission.CAMERA",
         "android.permission.RECORD_AUDIO"
       ],
-      "versionCode": 16
+      "versionCode": 17
     },
     "plugins": [
       "expo-router",
