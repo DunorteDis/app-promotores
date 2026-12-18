@@ -40,27 +40,73 @@ import {
 
 import { CameraSession } from './CameraSession';
 import { ErrorScreen } from './ErrorScreen';
-import { LoadingOverlay } from './LoadingOverlay';
-import { OfflineBanner } from './OfflineBanner';
+import { AZUL_NOITE, LoadingOverlay } from './LoadingOverlay';
 import { ScannerSession, type ScanResult } from './ScannerSession';
+import { guardarAgenda, origemDe } from '../lib/datasAgenda';
 
 // Build de desenvolvimento (expo run:android): abre o Vite local via adb
 // reverse (localhost no celular = PC). Release (__DEV__ false) segue produção.
-const TARGET_URL = __DEV__ ? 'http://localhost:8080' : 'https://vexo.dunorte.com.br';
+// EXPO_PUBLIC_VEXO_URL só no APK de teste (release apontando para a ponte do PC
+// pelo cabo, SCRUM-865); o build da Play não define e abre o site de produção.
+const TARGET_URL =
+  process.env.EXPO_PUBLIC_VEXO_URL || (__DEV__ ? 'http://localhost:8080' : 'https://vexo.dunorte.com.br');
+const ORIGEM_SITE = origemDe(TARGET_URL);
 
 type Props = {
   onOnlineChange?: (online: boolean) => void;
+  /** Cor das barras do site (cabeçalho/menu) para as faixas do sistema — SCRUM-873. */
+  onCorBarras?: (cor: string) => void;
 };
 
-const LOADING_TIMEOUT_MS = 8000;
-// Debounce pra EXIBIR o banner offline: blips de sonda/handover 5G↔4G duram
-// menos que isso e nunca chegam a mostrar banner. Voltar online é imediato.
+// Abertura (SCRUM-865): a camada nativa (LoadingOverlay) fica até o site dizer
+// que a primeira tela está pronta. Site antigo, que não manda o aviso de
+// suporte, libera a camada quando a página carrega, como antes — com esta folga
+// para o aviso, que sai do script do index.html, chegar antes da decisão.
+const GRACA_SITE_ANTIGO_MS = 400;
+// Dito ao site quando a camada nativa está cobrindo: a abertura dele some (não
+// anima por baixo à toa) e sai sem a animação de saída dela.
+const MARCA_ABERTURA_NATIVA =
+  "window.__vexoAberturaNativa=true;var a=document.getElementById('abertura');if(a)a.classList.add('nativa');true;";
+// Depois de mostrar a WebView, a página avisa quando já pintou dois quadros: só
+// aí a abertura sai (o 1º desenho da WebView é pesado e fica na prateleira parada).
+const SONDA_PINTOU =
+  "requestAnimationFrame(function(){requestAnimationFrame(function(){window.ReactNativeWebView&&window.ReactNativeWebView.postMessage(JSON.stringify({type:'abertura.pintou'}))})});true;";
+const PINTOU_MAX_MS = 800;
+const REVELAR_SEM_PRONTA_MS = 5000;
+// Debounce do aviso de offline pro pai (onOnlineChange): blips de sonda/handover
+// 5G↔4G duram menos que isso. Voltar online é imediato. A faixa vermelha nativa
+// de "sem conexão" saiu (SCRUM-803): quem avisa é o site, pela faixa única de
+// status, que sabe o que está na fila — o site recebe o snapshot cru da rede
+// pela ponte (network.update) logo abaixo.
 const OFFLINE_DEBOUNCE_MS = 4000;
 
-export function DunorteWebView({ onOnlineChange }: Props) {
+// Só "hsl(h, s%, l%)": é o que o site manda e o que o React Native entende.
+const COR_HSL = /^hsl\(\d{1,3}(\.\d+)?, \d{1,3}(\.\d+)?%, \d{1,3}(\.\d+)?%\)$/;
+
+export function DunorteWebView({ onOnlineChange, onCorBarras }: Props) {
   const webRef = useRef<WebView>(null);
   const [loading, setLoading] = useState(true);
-  const [online, setOnline] = useState(true);
+  const loadingRef = useRef(true);
+  loadingRef.current = loading;
+  // Abertura nativa: o site novo avisa que sabe conversar (e se já está salvo
+  // para abrir offline); depois, que a primeira tela está pronta.
+  const aberturaSiteRef = useRef(false);
+  const [concluirAbertura, setConcluirAbertura] = useState(false);
+  const [semOffline, setSemOffline] = useState(false);
+  // A WebView já existe (1º onLoadStart): a abertura pode começar a animar.
+  const [webViewCriada, setWebViewCriada] = useState(false);
+  // Com a abertura por cima, a WebView fica transparente (alpha 0 = o Android não
+  // a desenha): desenhar a página por baixo, mesmo coberta, custava ~15 ms por
+  // quadro e travava a animação por 100–180 ms no 1º desenho e no da 1ª tela.
+  // A abertura a mostra com a prateleira cheia e parada (revelarSite).
+  const [webVisivel, setWebVisivel] = useState(false);
+  const pintouRef = useRef<null | (() => void)>(null);
+  // Última cor das barras avisada pelo site; vai para as faixas do sistema
+  // quando a abertura sai (antes disso a faixa emenda com a abertura).
+  const corBarrasRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!loading && corBarrasRef.current) onCorBarras?.(corBarrasRef.current);
+  }, [loading, onCorBarras]);
   const [canGoBack, setCanGoBack] = useState(false);
 
   const batteryUnsubRef = useRef<null | (() => void)>(null);
@@ -123,19 +169,49 @@ export function DunorteWebView({ onOnlineChange }: Props) {
     }
   }, []);
 
+  // Sem o teto de 8 s que derrubava a camada: com internet lenta ela ficava por
+  // cima de uma página ainda vazia. Agora, aos 15 s, a própria camada mostra o
+  // aviso de internet lenta com "Tentar de novo" (LoadingOverlay).
   const showLoading = useCallback(() => {
-    setLoading(true);
     clearLoadingTimeout();
-    loadingTimeoutRef.current = setTimeout(() => {
-      setLoading(false);
-      loadingTimeoutRef.current = null;
-    }, LOADING_TIMEOUT_MS);
+    setConcluirAbertura(false);
+    setWebVisivel(false);
+    setLoading(true);
   }, [clearLoadingTimeout]);
+
+  // Prateleira cheia: mostra a WebView por baixo da abertura e espera a página
+  // pintar (ou o teto) — o peso do 1º desenho cai com a cena parada.
+  const revelarSite = useCallback(
+    () =>
+      new Promise<void>((ok) => {
+        const fim = () => {
+          clearTimeout(teto);
+          pintouRef.current = null;
+          ok();
+        };
+        const teto = setTimeout(fim, PINTOU_MAX_MS);
+        pintouRef.current = fim;
+        setWebVisivel(true);
+        webRef.current?.injectJavaScript(SONDA_PINTOU);
+      }),
+    [],
+  );
 
   const hideLoading = useCallback(() => {
     clearLoadingTimeout();
+    setConcluirAbertura(false);
     setLoading(false);
   }, [clearLoadingTimeout]);
+
+  // A página carregou. Site novo: a camada espera o "pronta". Site antigo (sem o
+  // aviso de suporte): libera depois da folga, como antes do SCRUM-865.
+  const liberarSeSiteAntigo = useCallback(() => {
+    if (aberturaSiteRef.current || loadingTimeoutRef.current) return;
+    loadingTimeoutRef.current = setTimeout(() => {
+      loadingTimeoutRef.current = null;
+      if (!aberturaSiteRef.current) hideLoading();
+    }, GRACA_SITE_ANTIGO_MS);
+  }, [hideLoading]);
 
   const sendResponse = useCallback((response: BridgeResponse) => {
     const script = `window.DunorteNative && window.DunorteNative.__handleMessage(${JSON.stringify(
@@ -536,6 +612,48 @@ export function DunorteWebView({ onOnlineChange }: Props) {
     (event: WebViewMessageEvent) => {
       try {
         const parsed = JSON.parse(event.nativeEvent.data);
+        // Avisos da abertura (SCRUM-865), sem id: não esperam resposta.
+        if (parsed?.type === 'abertura.suporte') {
+          aberturaSiteRef.current = true;
+          setSemOffline(!parsed.payload?.offline);
+          if (loadingRef.current) {
+            webRef.current?.injectJavaScript(MARCA_ABERTURA_NATIVA);
+            // Rede de segurança: site que ainda espera quadro para avisar
+            // (versão em cache) ficaria preso com a WebView sem desenhar.
+            setTimeout(() => {
+              if (loadingRef.current) setWebVisivel(true);
+            }, REVELAR_SEM_PRONTA_MS);
+          }
+          return;
+        }
+        if (parsed?.type === 'abertura.pronta') {
+          if (loadingRef.current) setConcluirAbertura(true);
+          return;
+        }
+        // SCRUM-884: agenda das datas comemorativas e versão das peças da abertura.
+        // Só vale vinda da página do próprio site (um link de fora não manda o app
+        // baixar nada); o endereço das peças o app monta (datasAgenda.ts).
+        if (parsed?.type === 'datas.agenda') {
+          const pagina = event.nativeEvent.url ?? '';
+          if (ORIGEM_SITE && (pagina === ORIGEM_SITE || pagina.startsWith(`${ORIGEM_SITE}/`))) {
+            void guardarAgenda(parsed.payload, ORIGEM_SITE);
+          }
+          return;
+        }
+        if (parsed?.type === 'tema.barras') {
+          const cor = parsed.payload?.cor;
+          if (typeof cor === 'string' && COR_HSL.test(cor)) {
+            corBarrasRef.current = cor;
+            // Com a abertura por cima, a faixa fica no azul-noite dela; a cor
+            // nova entra quando ela sai (efeito em `loading`).
+            if (!loadingRef.current) onCorBarras?.(cor);
+          }
+          return;
+        }
+        if (parsed?.type === 'abertura.pintou') {
+          pintouRef.current?.();
+          return;
+        }
         if (parsed && typeof parsed.id === 'string' && typeof parsed.type === 'string') {
           void handleRequest(parsed as BridgeRequest);
         }
@@ -543,7 +661,7 @@ export function DunorteWebView({ onOnlineChange }: Props) {
         // mensagens não-JSON são ignoradas
       }
     },
-    [handleRequest],
+    [handleRequest, onCorBarras],
   );
 
   // Varredura de cache na abertura (fire-and-forget): apaga temporários com
@@ -568,13 +686,11 @@ export function DunorteWebView({ onOnlineChange }: Props) {
           clearTimeout(offlineTimerRef.current);
           offlineTimerRef.current = null;
         }
-        setOnline(true);
         onOnlineChange?.(true);
       } else if (!offlineTimerRef.current) {
-        // Caiu: só mostra o banner se continuar fora após o debounce.
+        // Caiu: só avisa o pai se continuar fora após o debounce.
         offlineTimerRef.current = setTimeout(() => {
           offlineTimerRef.current = null;
-          setOnline(false);
           onOnlineChange?.(false);
         }, OFFLINE_DEBOUNCE_MS);
       }
@@ -627,11 +743,10 @@ export function DunorteWebView({ onOnlineChange }: Props) {
 
   return (
     <View style={styles.container}>
-      <OfflineBanner visible={!online} />
       <WebView
         ref={webRef}
         source={{ uri: TARGET_URL }}
-        style={styles.webview}
+        style={[styles.webview, loading && !webVisivel ? styles.oculta : null]}
         originWhitelist={['https://*', 'http://*', 'about:*']}
         injectedJavaScriptBeforeContentLoaded={INJECTED_JS}
         injectedJavaScript={INJECTED_JS}
@@ -656,10 +771,13 @@ export function DunorteWebView({ onOnlineChange }: Props) {
             attemptErrorRef.current = false;
           }
           if (!firstLoadDoneRef.current) showLoading();
+          setWebViewCriada(true);
         }}
         onLoadEnd={({ nativeEvent }) => {
           firstLoadDoneRef.current = true;
-          hideLoading();
+          // Carga que falhou não libera a camada: o onError já decidiu entre o
+          // retry silencioso (camada fica, sem recomeçar a animação) e a ErrorScreen.
+          if (!attemptErrorRef.current) liberarSeSiteAntigo();
           // Carga real terminou sem erro → some com a tela de erro (cobre o
           // retry e a recuperação espontânea quando a rede volta).
           const url = nativeEvent.url ?? '';
@@ -674,7 +792,7 @@ export function DunorteWebView({ onOnlineChange }: Props) {
           }
         }}
         onLoadProgress={({ nativeEvent }) => {
-          if (nativeEvent.progress >= 0.7) hideLoading();
+          if (nativeEvent.progress >= 0.7) liberarSeSiteAntigo();
         }}
         onNavigationStateChange={(state) => setCanGoBack(state.canGoBack)}
         onError={(syntheticEvent) => {
@@ -721,11 +839,10 @@ export function DunorteWebView({ onOnlineChange }: Props) {
           return true;
         }}
         // O view de erro PADRÃO do react-native-webview ("Error loading page")
-        // aparecia no vão do retry silencioso (o onLoadEnd da carga falha
-        // derruba o overlay). Substituído pelo mesmo visual do loading: durante
-        // o retry parece carga contínua; na falha definitiva a ErrorScreen
-        // cobre este view por cima.
-        renderError={() => <LoadingOverlay visible />}
+        // aparecia no vão do retry silencioso. Fica só o azul-noite: durante o
+        // retry a abertura nativa continua por cima (a carga que falha não a
+        // derruba mais); na falha definitiva a ErrorScreen cobre este view.
+        renderError={() => <View style={styles.container} />}
         javaScriptEnabled
         domStorageEnabled
         allowsBackForwardNavigationGestures
@@ -741,7 +858,10 @@ export function DunorteWebView({ onOnlineChange }: Props) {
         // Efeito colateral ACEITO: navegação do frame principal pra domínio
         // fora da lista é bloqueada no iOS (a ponte nativa continua funcionando
         // nos domínios listados). Sem efeito no Android.
-        limitsNavigationsToAppBoundDomains
+        // Build de DESENVOLVIMENTO (teste no Mac com o site local, SCRUM-889):
+        // localhost não é domínio do app, então a trava fica desligada — só nele,
+        // e lá o service worker (abrir sem internet) não vale. Loja: sempre ligada.
+        limitsNavigationsToAppBoundDomains={!__DEV__}
         mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
       />
       {/* ErrorScreen ANTES do LoadingOverlay: durante o retry o loading pinta
@@ -755,7 +875,15 @@ export function DunorteWebView({ onOnlineChange }: Props) {
           webRef.current?.reload();
         }}
       />
-      <LoadingOverlay visible={loading} />
+      <LoadingOverlay
+        visible={loading}
+        iniciar={webViewCriada}
+        concluir={concluirAbertura}
+        aoEncher={revelarSite}
+        onConcluida={hideLoading}
+        semOffline={semOffline}
+        onTentarDeNovo={() => webRef.current?.reload()}
+      />
       <CameraSession
         visible={cameraSession.visible}
         maxFotos={cameraSession.maxFotos}
@@ -772,7 +900,10 @@ export function DunorteWebView({ onOnlineChange }: Props) {
   );
 }
 
+// Azul-noite (moldura do app) no contêiner e na WebView: antes do site pintar
+// não aparece o branco padrão entre a tela nativa e a abertura do site.
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#ffffff' },
-  webview: { flex: 1 },
+  container: { flex: 1, backgroundColor: AZUL_NOITE },
+  webview: { flex: 1, backgroundColor: AZUL_NOITE },
+  oculta: { opacity: 0 },
 });
