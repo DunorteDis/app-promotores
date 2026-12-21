@@ -101,7 +101,7 @@
         "android.permission.CAMERA",
         "android.permission.RECORD_AUDIO"
       ],
-      "versionCode": 17
+      "versionCode": 18
     },
     "plugins": [
       "expo-router",
@@ -143,7 +143,8 @@
         {
           "photosPermission": "O aplicativo acessa suas fotos para registrar visitas.",
           "savePhotosPermission": "O aplicativo salva as fotos das pesquisas na galeria do seu celular.",
-          "isAccessMediaLocationEnabled": false
+          "isAccessMediaLocationEnabled": false,
+          "granularPermissions": []
         }
       ],
       [
